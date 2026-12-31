@@ -120,12 +120,17 @@ on:
         required: false
         type: string
         default: ''
+      use_github_hosted:
+        description: 'Run on GitHub-hosted ubuntu-24.04 instead of self-hosted fury-wsl'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
     # ubuntu-latest moved to 26.04 (2026-10): its glibc's C23 strchr returns const char *,
     # and the host libbpf build for resolve_btfids fails -Wincompatible-pointer-types-discards-qualifiers.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.use_github_hosted && 'ubuntu-24.04' || fromJSON('["self-hosted", "Linux", "X64", "fury-wsl"]') }}
     outputs:
       ksuver: ${{ steps.ksu_version.outputs.ksuver }}
       ak3name: ${{ steps.create_zip.outputs.ak3name }}
@@ -144,41 +149,65 @@ jobs:
           echo "当前仓库：$GITHUB_REPOSITORY"
           echo "当前分支：$GITHUB_REF_NAME"
           
-          sudo apt-mark hold firefox &&
-          sudo apt-mark hold libc-bin &&
-          sudo apt purge man-db &&
-          sudo rm -rf /var/lib/man-db/auto-update &&
-          sudo apt update &&
-          sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev libdw-dev &
-          #旧版完整指令：（由于经过验证大部分指令已内置于GitHub Action环境中，故进行精简）
-          #sudo apt-get install -y --no-install-recommends curl bison flex make binutils git perl gcc python3 python-is-python3 bc libssl-dev libelf-dev libdw-dev zip unzip ccache
-          
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            sudo apt-mark hold firefox &&
+            sudo apt-mark hold libc-bin &&
+            sudo apt purge man-db &&
+            sudo rm -rf /var/lib/man-db/auto-update &&
+            sudo apt update &&
+            sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev libdw-dev &
+          fi
+
           #使用最新版ccache v4.12.2（Ubuntu软件仓库的版本并非最新）
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/ccache-x86-64 -O ccache &&
-          sudo cp -f ./ccache /usr/bin/ccache &&
-          sudo chmod +x /usr/bin/ccache &&
-          rm -f ./ccache &
-          
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/ccache-x86-64 -O ccache &&
+            sudo cp -f ./ccache /usr/bin/ccache &&
+            sudo chmod +x /usr/bin/ccache &&
+            rm -f ./ccache &
+          else
+            mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/bin"
+            cp "$GITHUB_WORKSPACE/lib/ccache-x86-64" "$GITHUB_WORKSPACE/kernel_workspace/bin/ccache"
+            chmod +x "$GITHUB_WORKSPACE/kernel_workspace/bin/ccache"
+            echo "$GITHUB_WORKSPACE/kernel_workspace/bin" >> "$GITHUB_PATH"
+          fi
+
+          CACHE_DIR=""
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            CACHE_DIR="$HOME/.cache/sm8850-prebuilt"
+            mkdir -p "$CACHE_DIR"
+          fi
+          fetch_zip() {
+            local name="$1" url="$2" dest="$3"
+            if [ -n "$CACHE_DIR" ] && [ -s "$CACHE_DIR/$name" ]; then
+              cp "$CACHE_DIR/$name" "$dest"
+            else
+              aria2c -s16 -x16 -k1M "$url" -o "$dest"
+              if [ -n "$CACHE_DIR" ]; then
+                cp "$dest" "$CACHE_DIR/$name.tmp" && mv -f "$CACHE_DIR/$name.tmp" "$CACHE_DIR/$name"
+              fi
+            fi
+          }
+
           echo "正在克隆源码仓库..."
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/android_gki_kernel_common/archive/refs/heads/android16-6.12-2025-06.zip -o common.zip && 
-          unzip -q common.zip && 
+          fetch_zip "android16-6.12-2025-06.zip" "https://github.com/cctv18/android_gki_kernel_common/archive/refs/heads/android16-6.12-2025-06.zip" common.zip &&
+          unzip -q common.zip &&
           mv "android_gki_kernel_common-android16-6.12-2025-06" common &&
           rm -rf common.zip &
-          
+
           echo "正在克隆llvm-clang19工具链..." &&
           mkdir -p clang19 &&
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/clang-r536225.zip -o clang.zip &&
+          fetch_zip "clang-r536225.zip" "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/clang-r536225.zip" clang.zip &&
           unzip -q clang.zip -d clang19 &&
           rm -rf clang.zip &
-          
+
           echo "正在克隆Rust 1.82.0工具链..." &&
           mkdir -p rust &&
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/rust.zip -o rust.zip &&
+          fetch_zip "rust-1.82.0.zip" "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/rust.zip" rust.zip &&
           unzip -q rust.zip -d rust &&
           rm -rf rust.zip &
-          
+
           echo "正在克隆构建工具..." &&
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/build-tools.zip -o build-tools.zip &&
+          fetch_zip "build-tools.zip" "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225/build-tools.zip" build-tools.zip &&
           unzip -q build-tools.zip &&
           rm -rf build-tools.zip &
           
@@ -446,7 +475,7 @@ jobs:
           bash "${GITHUB_WORKSPACE}/patches-keep-visible/03-ksud-patch.sh"
 
       - name: keep-visible — setup Rust nightly + cargo-ndk
-        if: inputs.susfs_enable && (inputs.ksu_type == 'resukisu')
+        if: inputs.susfs_enable && (inputs.ksu_type == 'resukisu') && inputs.use_github_hosted
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ inputs.rust_toolchain || 'nightly' }}
@@ -457,7 +486,18 @@ jobs:
         if: inputs.susfs_enable && (inputs.ksu_type == 'resukisu')
         run: |
           set -euo pipefail
-          cargo install --locked cargo-ndk
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/.cache/android-ndk-r27c}"
+          TC="${{ inputs.rust_toolchain || 'nightly' }}"
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            if ! rustup toolchain list | grep -q "^${TC}"; then
+              rustup toolchain install "$TC" --profile minimal
+            fi
+            rustup target add --toolchain "$TC" aarch64-linux-android
+            rustup component add --toolchain "$TC" rust-src
+            export RUSTUP_TOOLCHAIN="$TC"
+          fi
+          command -v cargo-ndk >/dev/null || cargo install --locked cargo-ndk
           cd kernel_workspace/KernelSU/userspace/ksud
           cargo ndk -t aarch64-linux-android build --release \
             -Z build-std=std,core,panic_abort \
@@ -665,13 +705,13 @@ jobs:
             for f in ./common/scripts/setlocalversion; do
               sed -i "\$s|echo \"\\\$res\"|echo \"-${{ github.event.inputs.kernel_suffix }}\"|" "$f"
             done
-            sudo sed -i 's/-4k/-${{ github.event.inputs.KERNEL_SUFFIX }}/g' ./common/arch/arm64/configs/gki_defconfig
+            sed -i 's/-4k/-${{ github.event.inputs.KERNEL_SUFFIX }}/g' ./common/arch/arm64/configs/gki_defconfig
           else
             echo "当前内核版本后缀：${{ env.KERNEL_NAME }}"
             for f in ./common/scripts/setlocalversion; do
               sed -i "\$s|echo \"\\\$res\"|echo \"-${{ env.KERNEL_NAME }}\"|" "$f"
             done
-            sudo sed -i 's/-4k/-${{ env.KERNEL_NAME }}/g' ./common/arch/arm64/configs/gki_defconfig
+            sed -i 's/-4k/-${{ env.KERNEL_NAME }}/g' ./common/arch/arm64/configs/gki_defconfig
           fi
           sed -i 's/${scm_version}//' ./common/scripts/setlocalversion
           echo "CONFIG_LOCALVERSION_AUTO=n" >> ./common/arch/arm64/configs/gki_defconfig
@@ -780,10 +820,12 @@ jobs:
           source "./_setup_env.sh" 2>/dev/null || true
           
           #在构建内核的同时清除不必要的.NET, Android NDK, Haskell, CodeQL运行库，清理空间且不阻塞后续步骤运行
-          sudo rm -rf /usr/share/dotnet &
-          sudo rm -rf /usr/local/lib/android &
-          sudo rm -rf /opt/ghc &
-          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            sudo rm -rf /usr/share/dotnet &
+            sudo rm -rf /usr/local/lib/android &
+            sudo rm -rf /opt/ghc &
+            sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          fi
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="clang" LD="ld.lld" OBJCOPY="llvm-objcopy" O=out gki_defconfig &&
           export CC="$(pwd)/cc-wrapper" && export LD="$(pwd)/ld-wrapper" &&
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out Image
@@ -809,9 +851,15 @@ jobs:
         if: inputs.droidspaces_enable
         run: |
           set -euo pipefail
-          command -v pahole >/dev/null || sudo apt-get install -y --no-install-recommends dwarves >/dev/null
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            command -v pahole >/dev/null || sudo apt-get install -y --no-install-recommends dwarves >/dev/null
+          fi
           cd kernel_workspace/common
           bash "${GITHUB_WORKSPACE}/patches-droidspaces/verify.sh" "${GITHUB_WORKSPACE}/droidspaces-evidence"
+          if [ "${{ inputs.bbr_enable }}" != "false" ]; then
+            grep -qx 'CONFIG_TCP_CONG_BBR=y' out/.config || { echo "[FAIL] CONFIG_TCP_CONG_BBR=y missing from out/.config" >&2; exit 1; }
+            echo "[ok]   CONFIG_TCP_CONG_BBR=y"
+          fi
 
       - name: Droidspaces — upload ABI evidence
         if: inputs.droidspaces_enable && !cancelled()
